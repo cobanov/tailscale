@@ -26,3 +26,14 @@ func colorableOutput() (w io.Writer, ok bool) {
 	}
 	return colorable.NewColorableStdout(), true
 }
+
+// colorableStdout returns a writer to Stdout that renders ANSI color
+// escapes even when Stdout is not a terminal, for callers that were asked
+// to color their output unconditionally. If the Stdout writer is not
+// os.Stdout, it is returned unchanged.
+func colorableStdout() io.Writer {
+	if Stdout != os.Stdout {
+		return Stdout
+	}
+	return colorable.NewColorableStdout()
+}

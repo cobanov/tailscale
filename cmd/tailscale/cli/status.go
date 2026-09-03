@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -56,6 +57,7 @@ https://github.com/tailscale/tailscale/blob/main/ipn/ipnstate/ipnstate.go
 		fs.StringVar(&statusArgs.listen, "listen", "127.0.0.1:8384", "listen address for web mode; use port 0 for automatic")
 		fs.BoolVar(&statusArgs.browser, "browser", true, "open a browser in web mode")
 		fs.BoolVar(&statusArgs.header, "header", false, "show column headers in table format")
+		fs.StringVar(&statusArgs.color, "color", "auto", "colorize the status column in table format: auto, always, or never")
 		return fs
 	})(),
 }
@@ -69,6 +71,7 @@ var statusArgs struct {
 	self    bool   // in CLI mode, show status of local machine
 	peers   bool   // in CLI mode, show status of peer machines
 	header  bool   // in CLI mode, show column headers in table format
+	color   string // in CLI mode, whether to color the status column: auto, always, or never
 }
 
 const mullvadTCD = "mullvad.ts.net."
@@ -76,6 +79,10 @@ const mullvadTCD = "mullvad.ts.net."
 func runStatus(ctx context.Context, args []string) error {
 	if len(args) > 0 {
 		return errors.New("unexpected non-flag arguments to 'tailscale status'")
+	}
+	tableOut, useColor, err := statusTableOutput()
+	if err != nil {
+		return err
 	}
 	getStatus := localClient.Status
 	if !statusArgs.peers {
@@ -154,7 +161,7 @@ func runStatus(ctx context.Context, args []string) error {
 		os.Exit(1)
 	}
 
-	w := tabwriter.NewWriter(Stdout, 0, 0, 2, ' ', 0)
+	w := tabwriter.NewWriter(tableOut, 0, 0, 2, ' ', 0)
 	f := func(format string, a ...any) { fmt.Fprintf(w, format, a...) }
 	if statusArgs.header {
 		fmt.Fprintln(w, "IP\tHostname\tOwner\tOS\tStatus\t")
@@ -174,40 +181,44 @@ func runStatus(ctx context.Context, args []string) error {
 		if !ps.Online {
 			offline = "; offline" + lastSeenFmt(ps.LastSeen)
 		}
+		// The status cell is assembled separately so it can be colored as
+		// a whole before it goes through the tabwriter.
+		var status strings.Builder
+		s := func(format string, a ...any) { fmt.Fprintf(&status, format, a...) }
 		if !ps.Active {
 			if ps.ExitNode {
-				f("idle; exit node%s", offline)
+				s("idle; exit node%s", offline)
 			} else if ps.ExitNodeOption {
-				f("idle; offers exit node%s", offline)
+				s("idle; offers exit node%s", offline)
 			} else if anyTraffic {
-				f("idle%s", offline)
+				s("idle%s", offline)
 			} else if !ps.Online {
-				f("offline%s", lastSeenFmt(ps.LastSeen))
+				s("offline%s", lastSeenFmt(ps.LastSeen))
 			} else {
-				f("-")
+				s("-")
 			}
 		} else {
-			f("active; ")
+			s("active; ")
 			if ps.ExitNode {
-				f("exit node; ")
+				s("exit node; ")
 			} else if ps.ExitNodeOption {
-				f("offers exit node; ")
+				s("offers exit node; ")
 			}
 			if relay != "" && ps.CurAddr == "" && ps.PeerRelay == "" {
-				f("relay %q", relay)
+				s("relay %q", relay)
 			} else if ps.CurAddr != "" {
-				f("direct %s", ps.CurAddr)
+				s("direct %s", ps.CurAddr)
 			} else if ps.PeerRelay != "" {
-				f("peer-relay %s", ps.PeerRelay)
+				s("peer-relay %s", ps.PeerRelay)
 			}
 			if !ps.Online {
-				f("%s", offline)
+				s("%s", offline)
 			}
 		}
 		if anyTraffic {
-			f(", tx %d rx %d", ps.TxBytes, ps.RxBytes)
+			s(", tx %d rx %d", ps.TxBytes, ps.RxBytes)
 		}
-		f("\t\n")
+		f("%s\t\n", colorize(useColor, statusSGR(ps), status.String()))
 	}
 
 	if statusArgs.self && st.Self != nil {
@@ -254,6 +265,44 @@ func runStatus(ctx context.Context, args []string) error {
 }
 
 var hookOpenURL feature.Hook[func(string) error]
+
+// statusTableOutput returns the writer for the status table and whether
+// ANSI color escapes should be written to it, per the --color flag.
+func statusTableOutput() (w io.Writer, color bool, err error) {
+	switch statusArgs.color {
+	case "auto":
+		w, color = colorableOutput()
+		return w, color, nil
+	case "always":
+		return colorableStdout(), true, nil
+	case "never":
+		return Stdout, false, nil
+	}
+	return nil, false, fmt.Errorf("invalid --color value %q; want auto, always, or never", statusArgs.color)
+}
+
+// statusSGR returns the ANSI SGR parameter used to color the status
+// column for ps: green for peers with an active connection, grey for
+// offline peers, and "" (uncolored) for everything else.
+func statusSGR(ps *ipnstate.PeerStatus) string {
+	switch {
+	case !ps.Online:
+		return "90"
+	case ps.Active:
+		return "32"
+	}
+	return ""
+}
+
+// colorize wraps s in the ANSI SGR sequence for sgr when color is set.
+// Escape sequences count towards the cell width in text/tabwriter, so
+// this is only used on the last column, where it merely adds padding.
+func colorize(color bool, sgr, s string) string {
+	if !color || sgr == "" {
+		return s
+	}
+	return "\x1b[" + sgr + "m" + s + "\x1b[0m"
+}
 
 var hookPrintFunnelStatus feature.Hook[func(context.Context)]
 

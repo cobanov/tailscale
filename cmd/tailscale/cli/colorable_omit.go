@@ -10,3 +10,7 @@ import "io"
 func colorableOutput() (w io.Writer, ok bool) {
 	return Stdout, false
 }
+
+func colorableStdout() io.Writer {
+	return Stdout
+}
